@@ -142,7 +142,7 @@ Material:
     - _WorkflowMode: 1
     - _ZWrite: 1
     m_Colors:
-    - _BaseColor: {r: 0.7647059, g: 0.58117646, b: 0.58117646, a: 1}
+    - _BaseColor: {r: 0.72, g: 0.72, b: 0.72, a: 1}
     - _ColdColor: {r: 0.19999999, g: 0.73333323, b: 1, a: 1}
     - _Color: {r: 1, g: 1, b: 1, a: 1}
     - _EmissionColor: {r: 0, g: 0, b: 0, a: 1}

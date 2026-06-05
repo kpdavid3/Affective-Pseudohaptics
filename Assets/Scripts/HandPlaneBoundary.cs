@@ -27,17 +27,19 @@ public class HandPlaneColliderBoundary : MonoBehaviour
     [Tooltip("Pin the decoy hand to the plane when it's close, so XR tracking jitter does not visibly wobble the hand against the surface. Releases when the user clearly pulls away.")]
     public bool enableSurfaceStick = true;
     [Tooltip("Distance from the plane (m) at which the decoy hand begins sticking.")]
-    public float stickEnterDistance = 0.018f;
+    public float stickEnterDistance = 0.020f;
     [Tooltip("Distance from the plane (m) the decoy must clear before the stick releases. Provides hysteresis vs. stickEnterDistance.")]
     public float stickReleaseDistance = 0.060f;
     [Tooltip("Outward speed along the plane normal (m/s) that immediately releases the stick, so an intentional pull-away is not held back.")]
-    public float stickReleaseSpeed = 0.35f;
+    public float stickReleaseSpeed = 0.45f;
     [Tooltip("How quickly the decoy eases into the pinned position when first entering the stick band (Hz). Higher = snappier engage.")]
     public float stickEnterFollowHz = 18f;
-    [Tooltip("How tightly the decoy is held against the plane while stuck (Hz). Higher = stiffer pin against jitter.")]
-    public float stickHoldFollowHz = 45f;
+    [Tooltip("How tightly the decoy is held against the plane while stuck (Hz). Lower = more planted / ignores jitter, higher = stiffer pin that follows tracking more closely.")]
+    public float stickHoldFollowHz = 24f;
     [Tooltip("Outward-velocity low-pass cutoff (Hz) used for release detection. Low values ignore fast tracking jitter.")]
     public float outwardVelocityFilterHz = 8f;
+    [Tooltip("Max depth (m) the hand may momentarily sink past the surface during a fast push before a firm hard-stop overrides the soft hold. Keep small (a few mm).")]
+    public float maxStickPenetration = 0.004f;
 
     [Header("Debug")]
     public bool drawGizmos = true;
@@ -48,6 +50,8 @@ public class HandPlaneColliderBoundary : MonoBehaviour
     float _prevSignedDist;
     bool _hasPrevSignedDist;
     float _outwardVelocitySmoothed;
+    float _stickCorrection;
+    bool _warnedNoColliders;
 
     void Awake()
     {
@@ -66,12 +70,28 @@ public class HandPlaneColliderBoundary : MonoBehaviour
         _isStuck = false;
         _hasPrevSignedDist = false;
         _outwardVelocitySmoothed = 0f;
+        _stickCorrection = 0f;
     }
 
     void LateUpdate()
     {
-        if (!decoyHandRoot || !planeTransform || decoyColliders == null || decoyColliders.Length == 0)
+        if (!decoyHandRoot || !planeTransform)
             return;
+
+        // Re-resolve colliders lazily: another component (e.g. HandTextureDriver) may create
+        // the decoy's bone colliders during Awake, after this component's own Awake ran.
+        if ((decoyColliders == null || decoyColliders.Length == 0) && autoFindDecoyColliders)
+            decoyColliders = decoyHandRoot.GetComponentsInChildren<Collider>(true);
+
+        if (decoyColliders == null || decoyColliders.Length == 0)
+        {
+            if (!_warnedNoColliders)
+            {
+                Debug.LogWarning("[HandPlaneColliderBoundary] No decoy colliders found; surface stick/clamp disabled for this hand.", this);
+                _warnedNoColliders = true;
+            }
+            return;
+        }
 
         float planeZ   = planeTransform.position.z;
         float dirSign  = flipDirection ? -1f : 1f;
@@ -101,21 +121,19 @@ public class HandPlaneColliderBoundary : MonoBehaviour
             }
         }
 
-        if (havePenetration && maxPenetration > 0f)
-        {
-            decoyHandRoot.position += planeNormal * maxPenetration;
-            minSignedDist += maxPenetration;
-        }
+        float dt = Mathf.Max(Time.deltaTime, 1e-5f);
 
+        // Surface stick disabled: pure hard clamp so the hand never passes through.
         if (!enableSurfaceStick)
         {
+            if (havePenetration && maxPenetration > 0f)
+                decoyHandRoot.position += planeNormal * maxPenetration;
             _isStuck = false;
             _hasPrevSignedDist = false;
             _outwardVelocitySmoothed = 0f;
+            _stickCorrection = 0f;
             return;
         }
-
-        float dt = Mathf.Max(Time.deltaTime, 1e-5f);
 
         // Smooth outward velocity so high-frequency tracking jitter does not falsely trigger release.
         float rawOutwardVel = _hasPrevSignedDist ? (minSignedDist - _prevSignedDist) / dt : 0f;
@@ -139,28 +157,43 @@ public class HandPlaneColliderBoundary : MonoBehaviour
             _isStuck = true;
         }
 
+        // Outside the stick band: hard clamp only (never pass through), no soft hold.
         if (!_isStuck)
+        {
+            if (havePenetration && maxPenetration > 0f)
+                decoyHandRoot.position += planeNormal * maxPenetration;
+            _stickCorrection = 0f;
             return;
+        }
 
-        // While stuck, the closest collider should sit at exactly minDist above the plane.
-        // We translate the decoy root along the plane normal so XR tracking jitter does not show.
-        float targetOffsetAlongNormal = minDist - minSignedDist;
-        if (Mathf.Abs(targetOffsetAlongNormal) < 1e-5f)
-            return;
+        // While stuck, drive the closest collider toward exactly minDist using a damped
+        // follow. Smoothing the Z correction (rather than snapping every frame) keeps tracking
+        // noise and closest-collider switching from showing up as visible wobble, giving a
+        // planted / slightly sticky feel against the surface.
+        float desiredCorrection = minDist - minSignedDist; // + push out of surface, - ease toward it
 
-        // Use a faster follow when far from the target pin (initial engage),
-        // and a tighter follow when already near it (steady-state hold).
-        float blendHz = (Mathf.Abs(targetOffsetAlongNormal) > 0.01f)
+        // Faster engage when far from the pin, tighter (steadier) hold once close.
+        float blendHz = (Mathf.Abs(desiredCorrection) > 0.01f)
             ? stickEnterFollowHz
             : stickHoldFollowHz;
         float blend = 1f - Mathf.Exp(-2f * Mathf.PI * Mathf.Max(1f, blendHz) * dt);
-        float appliedOffsetAlongNormal = targetOffsetAlongNormal * blend;
 
-        decoyHandRoot.position += planeNormal * appliedOffsetAlongNormal;
+        _stickCorrection = Mathf.Lerp(_stickCorrection, desiredCorrection, blend);
+
+        // Safety: never let the smoothed hold leave the hand sunk deeper than maxStickPenetration.
+        // A genuine fast push past that depth gets a firm hard-stop instead of soft easing.
+        float minAllowedSignedDist = minDist - Mathf.Max(0f, maxStickPenetration);
+        if (minSignedDist + _stickCorrection < minAllowedSignedDist)
+            _stickCorrection = minAllowedSignedDist - minSignedDist;
+
+        if (Mathf.Abs(_stickCorrection) < 1e-6f)
+            return;
+
+        decoyHandRoot.position += planeNormal * _stickCorrection;
 
         // Keep the stored signed distance consistent with the position we just applied so
         // the next-frame outward-velocity estimate reflects XR motion, not our correction.
-        _prevSignedDist += appliedOffsetAlongNormal;
+        _prevSignedDist += _stickCorrection;
     }
 
     void OnDrawGizmosSelected()

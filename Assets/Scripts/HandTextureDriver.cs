@@ -30,6 +30,12 @@ public class HandTextureDriver : MonoBehaviour
     public float jointProbeRadius = 0.01f;
     [Tooltip("Max distance (m) from joint to counted contact.")]
     public float maxJointContactDistance = 0.025f;
+    [Tooltip("If the decoy hand has no colliders on its bones, create small sphere colliders at runtime so contact detection works (fixes hands whose skeleton was built without colliders).")]
+    public bool autoCreateDecoyCollidersIfMissing = true;
+    [Tooltip("Radius (m) of auto-created fallback decoy bone colliders.")]
+    public float autoDecoyColliderRadius = 0.009f;
+    [Tooltip("Force the decoy hand's Rigidbody(s) to kinematic. The decoy is driven purely by transform, so a non-kinematic body fights PhysX (depenetration) when pressed into the surface and drifts. Keep on.")]
+    public bool forceDecoyKinematic = true;
 
     [Header("World contact query")]
     public LayerMask contactLayers = ~0;
@@ -94,6 +100,7 @@ public class HandTextureDriver : MonoBehaviour
     Vector3 _smoothBasePosition;
     Quaternion _smoothBaseRotation;
     Vector3 _smoothEffectOffsetWorld;
+    bool _usingFallbackDecoyColliders;
 
     void Awake()
     {
@@ -122,6 +129,16 @@ public class HandTextureDriver : MonoBehaviour
 
         if (autoFindDecoyColliders || decoyJointColliders == null || decoyJointColliders.Length == 0)
             decoyJointColliders = decoyArmatureRoot.GetComponentsInChildren<Collider>(true);
+
+        _usingFallbackDecoyColliders = false;
+        if (autoCreateDecoyCollidersIfMissing && (decoyJointColliders == null || decoyJointColliders.Length == 0))
+        {
+            decoyJointColliders = CreateFallbackDecoyColliders();
+            _usingFallbackDecoyColliders = decoyJointColliders != null && decoyJointColliders.Length > 0;
+        }
+
+        if (forceDecoyKinematic)
+            EnsureDecoyKinematic();
 
         BuildBonePairs();
 
@@ -170,6 +187,58 @@ public class HandTextureDriver : MonoBehaviour
         _visualSettings = globals.visual;
     }
 
+    // Some decoy hands (e.g. a skeleton duplicated without a collider rig) ship with no
+    // colliders on their bones. Without colliders, joint contact probing and the plane
+    // boundary cannot work, so the pseudo-haptic effect barely triggers. Generate small
+    // sphere colliders on the decoy bones so behavior matches a hand that has a collider rig.
+    Collider[] CreateFallbackDecoyColliders()
+    {
+        if (!decoyArmatureRoot)
+            return new Collider[0];
+
+        var bones = decoyArmatureRoot.GetComponentsInChildren<Transform>(true);
+        var created = new List<Collider>(bones.Length);
+        float radius = Mathf.Max(0.001f, autoDecoyColliderRadius);
+
+        foreach (var bone in bones)
+        {
+            if (!bone || bone == decoyArmatureRoot)
+                continue;
+            if (bone.GetComponent<Collider>())
+                continue;
+
+            var sphere = bone.gameObject.AddComponent<SphereCollider>();
+            sphere.radius = radius;
+            sphere.isTrigger = false;
+            created.Add(sphere);
+        }
+
+        if (created.Count == 0)
+            Debug.LogWarning("[HandTextureDriver] Could not create fallback decoy colliders (no decoy bones found).");
+
+        return created.ToArray();
+    }
+
+    // The decoy is positioned every frame via transform.SetPositionAndRotation. A non-kinematic
+    // Rigidbody on it will be simulated by PhysX: when its colliders sit inside the surface (which
+    // the surface-stick intentionally allows by a few mm), PhysX applies depenetration velocity and
+    // the body drifts/fights, and does not settle when the hand is pulled away. Kinematic bodies are
+    // still detected by overlap queries, so contact still works.
+    void EnsureDecoyKinematic()
+    {
+        if (!decoyArmatureRoot)
+            return;
+
+        var bodies = decoyArmatureRoot.GetComponentsInChildren<Rigidbody>(true);
+        foreach (var rb in bodies)
+        {
+            if (!rb)
+                continue;
+            rb.isKinematic = true;
+            rb.interpolation = RigidbodyInterpolation.None;
+        }
+    }
+
     void BuildBonePairs()
     {
         _xrBoneTransformByName.Clear();
@@ -216,6 +285,14 @@ public class HandTextureDriver : MonoBehaviour
         _poseHistory.Tick(xrArmatureRoot, visualSettings.velocityLowpassHz, deltaTime, timeNow);
         Vector3 trackedRootPosition = _poseHistory.Position;
 
+        int effectiveJointsPerFrame = jointsPerFrame <= 0 ? int.MaxValue : jointsPerFrame;
+        if (_usingFallbackDecoyColliders)
+        {
+            // Fallback collider rigs can have many tiny joints; sampling all joints each frame
+            // avoids intermittent misses that otherwise feel inconsistent on touch.
+            effectiveJointsPerFrame = int.MaxValue;
+        }
+
         HandContactState contactState = _contactSensor.Sample(
             xrArmatureRoot,
             decoyArmatureRoot,
@@ -227,7 +304,7 @@ public class HandTextureDriver : MonoBehaviour
             contactReleaseTime,
             useBroadphase,
             broadphaseRadius,
-            jointsPerFrame <= 0 ? int.MaxValue : jointsPerFrame,
+            effectiveJointsPerFrame,
             contactDetailHz,
             trackedRootPosition,
             _poseHistory.Velocity,

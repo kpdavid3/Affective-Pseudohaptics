@@ -67,6 +67,8 @@ public class TestManager : MonoBehaviour
 
     [Header("UI")]
     public TextMeshProUGUI label;  // Shows current condition, modality, and effect
+    [Tooltip("Label on the middle button. Debug: Change Mode; study: Change participant.")]
+    public TextMeshProUGUI changeModeButtonLabel;
 
     [Header("Debug (Inspector only)")]
     [TextArea(15, 30)]
@@ -171,6 +173,7 @@ public class TestManager : MonoBehaviour
         trialsPerParticipant = TotalConditionCodes; // fixed design
 
         EnsureDesignGenerated();
+        UpdateChangeModeButtonLabel();
         ApplyCurrentTrialState();
     }
 
@@ -181,6 +184,7 @@ public class TestManager : MonoBehaviour
 
         // In editor: keep debug info / mapping visible
         EnsureDesignGenerated();
+        UpdateChangeModeButtonLabel();
     }
 
     void Update()
@@ -243,6 +247,15 @@ public class TestManager : MonoBehaviour
 
         UpdateDebugTrialPlan();
         UpdateConditionCodeLegendText();
+        UpdateChangeModeButtonLabel();
+    }
+
+    void UpdateChangeModeButtonLabel()
+    {
+        if (!changeModeButtonLabel)
+            return;
+
+        changeModeButtonLabel.text = debugMode ? "Change Mode" : "Change participant";
     }
 
     bool TrialSequencesOutOfDate()
@@ -695,6 +708,13 @@ public class TestManager : MonoBehaviour
                         $"Audio Effect: {audioSurfaceText}\n" +
                         $"Visual Effect: {visualSurfaceText}";
                 }
+                else if (debugAVCouplingMode == DebugAVCouplingMode.Baseline)
+                {
+                    label.text =
+                        "Condition: 1 / 1\n" +
+                        "Mode: Baseline\n" +
+                        "Effect: Neutral";
+                }
                 else
                 {
                     label.text =
@@ -781,7 +801,12 @@ public class TestManager : MonoBehaviour
     {
         if (!debugMode)
             return trialsPerParticipant;
-        return debugAVCouplingMode == DebugAVCouplingMode.Incongruent ? 4 : trialsPerParticipant;
+        return debugAVCouplingMode switch
+        {
+            DebugAVCouplingMode.Baseline => 1,
+            DebugAVCouplingMode.Incongruent => 4,
+            _ => trialsPerParticipant
+        };
     }
 
     static SurfaceType IncongruentVisualSurfaceByIndex(int i)
@@ -827,6 +852,9 @@ public class TestManager : MonoBehaviour
             DebugAVCouplingMode.Incongruent => DebugAVCouplingMode.Baseline,
             _ => DebugAVCouplingMode.Congruent
         };
+
+        if (debugAVCouplingMode == DebugAVCouplingMode.Baseline)
+            _trialIndex = 0;
 
         ApplyCurrentTrialState();
     }
